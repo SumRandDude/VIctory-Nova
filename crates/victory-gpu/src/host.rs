@@ -5373,9 +5373,19 @@ impl Host {
     /// then, in the line's order, each flight's read-backs, its
     /// bottom-of-pipe writes and the fence signals behind it. Title memory
     /// is complete before the title is told anything.
-    fn relay_land(&self, items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
+    fn relay_land(&self, mut items: Vec<Late>, fetch: &mut Option<RelayFetch>) {
         let landing = std::time::Instant::now();
         let mut stage = crate::timeline::span("landing: what is to be looked through");
+        // The relay takes only flights whose GPU fence has completed.
+        // Give recording threads their slots back before CPU readbacks and
+        // memory merges, which retain the lists and their resources.
+        for item in &mut items {
+            if let Late::Run(flight) = item {
+                for detached in &mut flight.lists {
+                    detached.release_tables();
+                }
+            }
+        }
         {
             let flights: Vec<&Flight> = items
                 .iter()
@@ -5439,7 +5449,7 @@ impl Host {
         let mut telling = std::time::Instant::now();
         for item in items {
             telling = match item {
-                Late::Run(mut flight) => {
+                Late::Run(flight) => {
                     last = flight.number;
                     for &i in &flight.order {
                         read_backs(flight.lists[i].host());
@@ -5449,9 +5459,6 @@ impl Host {
                     }
                     if let Some(own) = flight.own {
                         own.landed();
-                    }
-                    for detached in &mut flight.lists {
-                        detached.release_tables();
                     }
                     landed.push((flight.lists, flight.order));
                     crate::land::spent(crate::land::stat::READ_BACKS, telling)
@@ -8974,18 +8981,29 @@ impl Batch {
             crate::watch::ask_ahead(&ranges);
         }
         FLUSHES[3].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        crate::shadow::wide_each(spans.len() + due.len(), move |i| {
+        // Large refresh batches mostly find clean spans. Claim them in
+        // groups to avoid contending on the work queue for each cheap check.
+        let spans_per_job = if many { 16 } else { 1 };
+        let jobs = spans.len().div_ceil(spans_per_job);
+        crate::shadow::wide_each(jobs + due.len(), move |i| {
             // The textures first: they are the longer pieces.
             let Some(i) = i.checked_sub(due.len()) else {
                 due[i].refresh();
                 return;
             };
-            let (shadow, from, to) = &spans[i];
-            if many && shadow.nothing_new(*from, *to - *from) {
-                FLUSHES[2].fetch_add(1, Ordering::Relaxed);
-                return;
+            let first = i * spans_per_job;
+            let end = (first + spans_per_job).min(spans.len());
+            let mut unchanged = 0;
+            for (shadow, from, to) in &spans[first..end] {
+                if many && shadow.nothing_new(*from, *to - *from) {
+                    unchanged += 1;
+                } else {
+                    Self::update(shadow, *from, *to);
+                }
             }
-            Self::update(shadow, *from, *to);
+            if unchanged != 0 {
+                FLUSHES[2].fetch_add(unchanged, Ordering::Relaxed);
+            }
         });
         if ahead {
             crate::watch::ask_ahead_done();

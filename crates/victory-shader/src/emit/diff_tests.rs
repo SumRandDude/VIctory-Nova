@@ -41,6 +41,10 @@ V vs(float4 p : POSITION, float2 uv : TEXCOORD0) {
 /// Pixel shaders, each `ps`.
 const CASES: &[(&str, &str)] = &[
     (
+        "primitive id",
+        "[RootSignature(RS)] float4 ps(uint id : SV_PrimitiveID) : SV_Target { return float4(id + 1, 0, 0, 1); }",
+    ),
+    (
         "constant",
         "[RootSignature(RS)] float4 ps(V i) : SV_Target { return float4(0.25, 0.5, 1, 0.75); }",
     ),
@@ -765,15 +769,15 @@ fn translated_shaders_draw_as_pc_ones() {
         3.0, -1.0, 0.5, 1.0, 2.0, 1.0,
     ];
     let textures: [(u32, u32, &[[f32; 4]]); 2] = [(1, 1, &dummy), (4, 4, &texels)];
-    let draw = |roots| Draw {
-        roots,
-        textures: &textures,
-        samplers: &samplers,
-        vertices: &vertices,
-        stride: 24,
-        size: (16, 16),
-        mesh_groups: 0,
-    };
+    // Two triangles cover the target, making both primitive IDs observable.
+    let quad = [
+        -1.0, -1.0, 0.5, 1.0, 0.0, 1.0, //
+        -1.0, 1.0, 0.5, 1.0, 0.0, 0.0, //
+        1.0, -1.0, 0.5, 1.0, 1.0, 1.0, //
+        1.0, -1.0, 0.5, 1.0, 1.0, 1.0, //
+        -1.0, 1.0, 0.5, 1.0, 0.0, 0.0, //
+        1.0, 1.0, 0.5, 1.0, 1.0, 0.0,
+    ];
     let mut failures = Vec::new();
     let only = std::env::var("VICTORY_DIFF_ONLY").ok();
     for (name, src) in CASES
@@ -808,6 +812,16 @@ fn translated_shaders_draw_as_pc_ones() {
             }
         }
         let (root_t, pso_t) = host.pipeline(&vs_c, &ps_c).unwrap();
+        let geometry: &[f32] = if *name == "primitive id" { &quad } else { &vertices };
+        let draw = |roots| Draw {
+            roots,
+            textures: &textures,
+            samplers: &samplers,
+            vertices: geometry,
+            stride: 24,
+            size: (16, 16),
+            mesh_groups: 0,
+        };
         let ours = host
             .draw(
                 &root_t,
@@ -850,6 +864,10 @@ fn translated_shaders_draw_as_pc_ones() {
                 ]),
             )
             .unwrap();
+        if *name == "primitive id" {
+            assert!(theirs.iter().any(|pixel| pixel[0] == 1.0));
+            assert!(theirs.iter().any(|pixel| pixel[0] == 2.0));
+        }
 
         let worst = ours
             .iter()
@@ -1097,6 +1115,18 @@ fn translated_compute_matches_pc() {
         }
     };
     let dir = std::env::temp_dir().join(format!("victory-diff-cs-{}", std::process::id()));
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the feature query writes to the matching D3D12 options struct.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut waves).cast(),
+            size_of_val(&waves) as u32,
+        )
+    }
+    .expect("querying the test adapter's wave limits");
+    // Match runtime translation without affecting tests on other threads.
+    super::lower::TEST_HOST_WAVE.set(Some(waves.WaveLaneCountMax));
     std::fs::create_dir_all(&dir).unwrap();
     let k = [0.75f32, -1.5, 2.0, 0.125].map(f32::to_bits);
     let texels: Vec<[f32; 4]> = (0..16)
